@@ -7558,12 +7558,12 @@ function WP.isValidImageBytes(bytes)
 	local b1, b2, b3, b4 = string.byte(bytes, 1, 4)
 	if b1 == 0x89 and b2 == 0x50 and b3 == 0x4E and b4 == 0x47 then
 		-- PNG must contain IEND trailer (rejects truncated/partial downloads)
-		local tail = bytes:sub(math.max(1, #bytes - 32))
+		local tail = bytes:sub(math.max(1, #bytes - 64))
 		return (tail:find("IEND", 1, true) ~= nil) or (#bytes <= 256)
 	end
 	if b1 == 0xFF and b2 == 0xD8 and b3 == 0xFF then
-		-- JPEG must contain EOI (0xFF 0xD9) near tail (rejects truncated downloads)
-		local tail = bytes:sub(math.max(1, #bytes - 24))
+		-- JPEG must contain EOI (0xFF 0xD9) near tail (allows trailing EXIF/padding bytes)
+		local tail = bytes:sub(math.max(1, #bytes - 128))
 		return (tail:find("\255\217", 1, true) ~= nil) or (#bytes <= 256)
 	end
 	if b1 == 0x52 and b2 == 0x49 and b3 == 0x46 and b4 == 0x46 then
@@ -7621,22 +7621,37 @@ end
 
 function WP.verifyAssetLoaded(asset, timeoutSec)
 	if type(asset) ~= "string" or #asset == 0 then return false end
-	-- 1. Preload via Roblox ContentProvider when available
+	-- 0. Fast-path: if a visible gallery thumbnail already loaded this exact asset, accept immediately
+	for _, rec in ipairs(WP.previewTiles) do
+		if rec and rec.img and rec.img.Parent and rec.img.Image == asset then
+			local okL, isL = pcall(function() return rec.img.IsLoaded == true end)
+			if okL and isL then return true end
+		end
+	end
+	-- 1. Preload via Roblox ContentProvider (captures explicit AssetFetchStatus.Failure)
+	local fetchFailed = false
 	pcall(function()
 		local cp = game:GetService("ContentProvider")
 		if cp and cp.PreloadAsync then
-			cp:PreloadAsync({ asset })
+			cp:PreloadAsync({ asset }, function(_, status)
+				if status and tostring(status):find("Failure", 1, true) then
+					fetchFailed = true
+				end
+			end)
 		end
 	end)
-	-- 2. Verify real IsLoaded on a reusable 1x1 hidden probe ImageLabel (prevents invisible/blank wallpaper!)
-	if not UI.gui or not UI.gui.Parent then return true end
+	if fetchFailed then return false end
+	-- 2. On-screen non-culled probe inside UI.wpLayer (ImageTransparency=0.99 so Roblox UI renderer actually decodes it!)
+	local probeParent = (UI.wpLayer and UI.wpLayer.Parent) and UI.wpLayer or UI.gui
+	if not probeParent or not probeParent.Parent then return true end
 	if not UI.wpProbeImg or not UI.wpProbeImg.Parent then
-		local pr = Instance.new("ImageLabel", UI.gui)
+		local pr = Instance.new("ImageLabel", probeParent)
 		pr.Name = "BHR_WPProbe"
-		pr.Size = UDim2.fromOffset(1, 1)
-		pr.Position = UDim2.fromOffset(-10, -10)
+		pr.Size = UDim2.fromOffset(16, 16)
+		pr.Position = UDim2.fromOffset(0, 0)
 		pr.BackgroundTransparency = 1
-		pr.ImageTransparency = 1
+		pr.ImageTransparency = 0.99
+		pr.Active = false
 		pr.Visible = true
 		pr.ZIndex = 0
 		UI.wpProbeImg = pr
@@ -7644,7 +7659,7 @@ function WP.verifyAssetLoaded(asset, timeoutSec)
 	local probe = UI.wpProbeImg
 	probe.Image = ""
 	probe.Image = asset
-	local deadline = os.clock() + (timeoutSec or 2.2)
+	local deadline = os.clock() + (timeoutSec or 0.65)
 	local loaded = false
 	local hasProp = true
 	pcall(function()
@@ -7654,15 +7669,21 @@ function WP.verifyAssetLoaded(asset, timeoutSec)
 			loaded = (probe.IsLoaded == true)
 		end
 	end)
-	if not hasProp then return true end
+	if not hasProp or loaded then return true end
 	local steps = 0
-	while not loaded and os.clock() < deadline and steps < 60 do
+	while not loaded and os.clock() < deadline and steps < 22 do
 		if closed then return false end
 		steps = steps + 1
-		task.wait(0.04)
+		task.wait(0.03)
 		pcall(function() loaded = (probe.IsLoaded == true) end)
 	end
-	return loaded
+	if loaded then return true end
+	-- Note: many executors render getcustomasset local files fine while leaving ImageLabel.IsLoaded == false;
+	-- if ContentProvider did not report Failure and raw file bytes already passed WP.isValidImageBytes, allow apply
+	-- unless strictProbe is requested.
+	if WP.strictProbe then return false end
+	local isLocalCustom = (not asset:match("^rbxassetid://"))
+	return isLocalCustom and (not fetchFailed)
 end
 
 function WP.findById(idOrLegacy)
@@ -8023,9 +8044,30 @@ local function selectHentaiHubWallpaper(wp)
 
 	local cached = WP.resolveCachedAsset(wp)
 	if cached then
-		-- Verify cached asset loads cleanly before replacing current visible wallpaper
-		if commitVerifiedAsset(cached) then return end
-		-- Cached asset failed decode -> fall through once to clean re-download
+		-- Verify asynchronously so clicking a tile NEVER freezes the UI thread
+		WP.loadingId = wp.id
+		wpStatusText = "Aplicando " .. wp.name .. "..."
+		WP.updateStatusUI()
+		if WP.updateStatesHook then pcall(WP.updateStatesHook) end
+		task.spawn(function()
+			if WP.selectToken ~= myToken or closed then return end
+			if commitVerifiedAsset(cached) then return end
+			-- Cached asset failed decode -> attempt one clean re-download
+			WP.ensureAsset(wp, function(asset, err)
+				if WP.selectToken ~= myToken or closed then return end
+				if asset and #asset > 0 then
+					commitVerifiedAsset(asset)
+				else
+					WP.loadingId = nil
+					UIState.Wallpaper.PresetId = prevPreset
+					UIState.Wallpaper.Id = prevId
+					wpStatusText = (err == "unsupported") and "Sin soporte local (usa rbxassetid)" or ("Error al cargar " .. wp.name .. " (fondo conservado)")
+					WP.updateStatusUI()
+					if WP.updateStatesHook then pcall(WP.updateStatesHook) end
+				end
+			end)
+		end)
+		return
 	end
 
 	-- Keep previous wallpaper visible while loading (zero blank/invisible screen!)
@@ -10000,30 +10042,30 @@ renderTab = function(name)
 				tStroke.Thickness = isSel and 1.6 or 1
 				tStroke.Transparency = isSel and 0.08 or 0.48
 
-				-- Preview image frame
+				-- Preview image frame (Active = false so clicks always reach parent tile button cleanly)
 				local thumbBg = Instance.new("Frame", tile)
-				thumbBg.Size, thumbBg.Position, thumbBg.BackgroundColor3, thumbBg.BackgroundTransparency, thumbBg.BorderSizePixel, thumbBg.ClipsDescendants, thumbBg.ZIndex = UDim2.new(1, -8, 0, 72), UDim2.fromOffset(4, 4), Color3.fromRGB(10, 12, 18), 0.15, 0, true, 7
+				thumbBg.Size, thumbBg.Position, thumbBg.BackgroundColor3, thumbBg.BackgroundTransparency, thumbBg.BorderSizePixel, thumbBg.ClipsDescendants, thumbBg.Active, thumbBg.ZIndex = UDim2.new(1, -8, 0, 72), UDim2.fromOffset(4, 4), Color3.fromRGB(10, 12, 18), 0.15, 0, true, false, 7
 				Instance.new("UICorner", thumbBg).CornerRadius = UDim.new(0, 7)
 
 				local thumbImg = Instance.new("ImageLabel", thumbBg)
 				thumbImg.Name = "PreviewImg"
-				thumbImg.Size, thumbImg.BackgroundTransparency, thumbImg.ScaleType, thumbImg.Visible, thumbImg.ZIndex = UDim2.fromScale(1, 1), 1, Enum.ScaleType.Crop, false, 8
+				thumbImg.Size, thumbImg.BackgroundTransparency, thumbImg.ScaleType, thumbImg.Visible, thumbImg.Active, thumbImg.ZIndex = UDim2.fromScale(1, 1), 1, Enum.ScaleType.Crop, false, false, 8
 
 				local phLbl = Instance.new("TextLabel", thumbBg)
-				phLbl.Size, phLbl.BackgroundTransparency, phLbl.Font, phLbl.TextSize, phLbl.TextColor3, phLbl.Text, phLbl.ZIndex = UDim2.fromScale(1, 1), 1, Enum.Font.GothamMedium, 8, th.Sub, "Vista previa", 8
+				phLbl.Size, phLbl.BackgroundTransparency, phLbl.Font, phLbl.TextSize, phLbl.TextColor3, phLbl.Text, phLbl.Active, phLbl.ZIndex = UDim2.fromScale(1, 1), 1, Enum.Font.GothamMedium, 8, th.Sub, "Vista previa", false, 8
 
 				-- Subtle NEW badge (top-left)
 				if isNew then
 					local newTag = Instance.new("TextLabel", thumbBg)
 					newTag.Name = "NewBadge"
-					newTag.Size, newTag.Position, newTag.BackgroundColor3, newTag.BackgroundTransparency, newTag.TextColor3, newTag.Font, newTag.TextSize, newTag.Text, newTag.ZIndex = UDim2.fromOffset(30, 14), UDim2.fromOffset(4, 4), th.Accent, 0.15, Color3.fromRGB(255, 255, 255), Enum.Font.GothamBold, 7, "NEW", 10
+					newTag.Size, newTag.Position, newTag.BackgroundColor3, newTag.BackgroundTransparency, newTag.TextColor3, newTag.Font, newTag.TextSize, newTag.Text, newTag.Active, newTag.ZIndex = UDim2.fromOffset(30, 14), UDim2.fromOffset(4, 4), th.Accent, 0.15, Color3.fromRGB(255, 255, 255), Enum.Font.GothamBold, 7, "NEW", false, 10
 					Instance.new("UICorner", newTag).CornerRadius = UDim.new(0, 5)
 				end
 
 				-- Reusable Selected indicator badge (toggled in-place without rebuilding!)
 				local selTag = Instance.new("TextLabel", thumbBg)
 				selTag.Name = "SelectedBadge"
-				selTag.Size, selTag.Position, selTag.BackgroundColor3, selTag.BackgroundTransparency, selTag.TextColor3, selTag.Font, selTag.TextSize, selTag.Text, selTag.Visible, selTag.ZIndex = UDim2.fromOffset(42, 14), UDim2.new(0, 4, 1, -18), th.StateOn, 0.14, Color3.fromRGB(10, 16, 14), Enum.Font.GothamBold, 7, "ACTIVO", isSel, 10
+				selTag.Size, selTag.Position, selTag.BackgroundColor3, selTag.BackgroundTransparency, selTag.TextColor3, selTag.Font, selTag.TextSize, selTag.Text, selTag.Visible, selTag.Active, selTag.ZIndex = UDim2.fromOffset(42, 14), UDim2.new(0, 4, 1, -18), th.StateOn, 0.14, Color3.fromRGB(10, 16, 14), Enum.Font.GothamBold, 7, "ACTIVO", isSel, false, 10
 				Instance.new("UICorner", selTag).CornerRadius = UDim.new(0, 5)
 
 				-- Favorite star toggle (top-right)
@@ -10044,7 +10086,7 @@ renderTab = function(name)
 				-- Wallpaper name below thumbnail
 				local nmLbl = Instance.new("TextLabel", tile)
 				nmLbl.Name = "TitleLbl"
-				nmLbl.Size, nmLbl.Position, nmLbl.BackgroundTransparency, nmLbl.Font, nmLbl.TextSize, nmLbl.TextColor3, nmLbl.TextXAlignment, nmLbl.TextTruncate, nmLbl.ZIndex = UDim2.new(1, -10, 0, 22), UDim2.fromOffset(5, 79), 1, isSel and Enum.Font.GothamBold or Enum.Font.GothamMedium, 9, isSel and th.Text or th.Sub, Enum.TextXAlignment.Center, Enum.TextTruncate.AtEnd, 8
+				nmLbl.Size, nmLbl.Position, nmLbl.BackgroundTransparency, nmLbl.Font, nmLbl.TextSize, nmLbl.TextColor3, nmLbl.TextXAlignment, nmLbl.TextTruncate, nmLbl.Active, nmLbl.ZIndex = UDim2.new(1, -10, 0, 22), UDim2.fromOffset(5, 79), 1, isSel and Enum.Font.GothamBold or Enum.Font.GothamMedium, 9, isSel and th.Text or th.Sub, Enum.TextXAlignment.Center, Enum.TextTruncate.AtEnd, false, 8
 				nmLbl.Text = (WP.loadingId == wp.id) and ("Cargando...") or wp.name
 
 				local tileRec = { wp = wp, tile = tile, stroke = tStroke, selTag = selTag, starBtn = starBtn, nmLbl = nmLbl, img = thumbImg, placeholder = phLbl, y = yPos, h = tileH, loaded = false, queued = false, failed = false }
